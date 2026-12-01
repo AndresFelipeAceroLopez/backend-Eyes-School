@@ -12,7 +12,7 @@ copy .env.example .env         # y complete DATABASE_URL, SECRET_KEY, etc.
 uvicorn main:app --reload
 ```
 
-La documentación interactiva queda en `http://localhost:8000/docs`.
+La documentación interactiva queda en `http://localhost:8000/docs`. 
 
 ### Variables de entorno
 
