@@ -1,0 +1,108 @@
+# Respaldo diario de PostgreSQL (Eyes School) hacia Azure Blob Storage
+# Ubicación en el repositorio: .github/workflows/respaldo_diario.yml
+#
+# Secretos requeridos (GitHub → Settings → Secrets and variables → Actions):
+#   RENDER_DATABASE_URL  URL externa de Render, terminada en ?sslmode=require
+#   BACKUP_7Z_PASSWORD   contraseña del archivo .7z (la misma que guardan en la carpeta privada)
+#   AZ_STORAGE_ACCOUNT   eyesschoolbackups2026
+#   AZ_STORAGE_KEY       Access key de la cuenta de almacenamiento
+
+name: Respaldo diario PostgreSQL
+
+on:
+  schedule:
+    - cron: '0 7 * * *'   # todos los días a las 02:00 hora Colombia (07:00 UTC)
+  workflow_dispatch:      # permite ejecutarlo a mano desde la pestaña Actions
+
+permissions:
+  contents: read
+
+concurrency:
+  group: respaldo-diario
+  cancel-in-progress: false
+
+jobs:
+  respaldo:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CONTAINER: eyesschool-backups
+    steps:
+      - name: Instalar cliente PostgreSQL 18 y 7-Zip
+        run: |
+          set -euo pipefail
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc \
+            https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          . /etc/os-release
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
+            | sudo tee /etc/apt/sources.list.d/pgdg.list > /dev/null
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq postgresql-client-18 p7zip-full
+          /usr/lib/postgresql/18/bin/pg_dump --version
+
+      - name: Exportar, cifrar, subir y verificar
+        env:
+          DATABASE_URL: ${{ secrets.RENDER_DATABASE_URL }}
+          BACKUP_PASSWORD: ${{ secrets.BACKUP_7Z_PASSWORD }}
+          AZURE_STORAGE_ACCOUNT: ${{ secrets.AZ_STORAGE_ACCOUNT }}
+          AZURE_STORAGE_KEY: ${{ secrets.AZ_STORAGE_KEY }}
+        run: |
+          set -euo pipefail
+          for v in DATABASE_URL BACKUP_PASSWORD AZURE_STORAGE_ACCOUNT AZURE_STORAGE_KEY; do
+            if [ -z "${!v:-}" ]; then echo "::error::Falta el secreto para $v"; exit 1; fi
+          done
+
+          PGBIN=/usr/lib/postgresql/18/bin
+          FECHA=$(date -u +%Y%m%dT%H%M%SZ)
+          BASE="eyesschool_${FECHA}"
+          WORK=$(mktemp -d)
+          trap 'rm -rf "$WORK"' EXIT
+          cd "$WORK"
+          INICIO=$(date -u +%s)
+
+          echo "1/4 Exportando la base de datos"
+          "$PGBIN/pg_dump" "$DATABASE_URL" -Fc --no-owner --no-acl -f "$BASE.dump"
+          TABLAS=$("$PGBIN/pg_restore" --list "$BASE.dump" | grep -c ' TABLE DATA ' || true)
+          if [ "$TABLAS" -eq 0 ]; then echo "::error::El volcado no contiene datos de tablas"; exit 1; fi
+
+          echo "2/4 Cifrando con 7-Zip (AES-256) y probando el archivo"
+          7z a -t7z -mhe=on -p"$BACKUP_PASSWORD" "$BASE.7z" "$BASE.dump" > /dev/null
+          rm -f "$BASE.dump"
+          7z t -p"$BACKUP_PASSWORD" "$BASE.7z" > /dev/null   # equivale a «Probar» en 7-Zip
+          sha256sum "$BASE.7z" > "$BASE.7z.sha256"
+          HASH=$(cut -d' ' -f1 "$BASE.7z.sha256")
+          TAM=$(stat -c %s "$BASE.7z")
+
+          echo "3/4 Subiendo a Azure Blob Storage"
+          DESTINOS="diarios"
+          if [ "$(TZ=America/Bogota date +%d)" = "01" ]; then DESTINOS="diarios mensuales"; fi
+          for d in $DESTINOS; do
+            az storage blob upload --only-show-errors --overwrite false \
+              --container-name "$CONTAINER" --name "$d/$BASE.7z" --file "$BASE.7z"
+            az storage blob upload --only-show-errors --overwrite false \
+              --container-name "$CONTAINER" --name "$d/$BASE.7z.sha256" --file "$BASE.7z.sha256"
+          done
+
+          echo "4/4 Descargando la copia y comparando SHA-256"
+          az storage blob download --only-show-errors \
+            --container-name "$CONTAINER" --name "diarios/$BASE.7z" --file verificacion.7z
+          HASH2=$(sha256sum verificacion.7z | cut -d' ' -f1)
+          if [ "$HASH" != "$HASH2" ]; then echo "::error::El SHA-256 de la copia descargada no coincide"; exit 1; fi
+          FIN=$(date -u +%s)
+
+          {
+            echo "## Respaldo ${BASE}"
+            echo ""
+            echo "| Dato | Valor |"
+            echo "|---|---|"
+            echo "| Fecha (Colombia) | $(TZ=America/Bogota date '+%d/%m/%Y %H:%M:%S') |"
+            echo "| Tablas con datos | ${TABLAS} |"
+            echo "| Archivo | ${DESTINOS// /, }/${BASE}.7z |"
+            echo "| Tamaño | ${TAM} bytes |"
+            echo "| SHA-256 | \`${HASH}\` |"
+            echo "| Prueba 7-Zip (Probar) | Correcta |"
+            echo "| SHA-256 tras descarga | Coincide |"
+            echo "| Duración total | $((FIN - INICIO)) s |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "Respaldo terminado: ${BASE}.7z (${TAM} bytes), SHA-256 ${HASH}"
